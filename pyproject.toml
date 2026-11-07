@@ -1,0 +1,27 @@
+[project]
+name = "electricity-price-upsampling"
+version = "0.2.0"
+description = "60-minute to 15-minute European & Swiss day-ahead electricity price super-resolution"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.31",
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "scipy>=1.12",
+    "xgboost>=2.1",
+    "lightgbm>=4.3",
+    "matplotlib>=3.8",
+    "jupyter>=1.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ipykernel>=6.29",
+    "nbconvert>=7.16",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
