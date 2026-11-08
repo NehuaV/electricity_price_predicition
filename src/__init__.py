@@ -1,4 +1,4 @@
-"""Core modules for 60-min to 15-min European & Swiss electricity price super-resolution."""
+"""Core modules for estimating 15-minute Swiss and European electricity prices from hourly data."""
 
 from .config import HOURS, PALETTE, QUARTERS, SEED, TRAIN_END, VERIFY_END, ZONE_LABELS, ZONES
 from .data import download_entsoe_via_energy_charts, load_entsoe_manual_csv, prepare_dataset, summarize_by_zone
@@ -11,7 +11,7 @@ from .evaluation import (
     project_zero_mean_4q,
     reconstruct_and_score,
 )
-from .features import PRUNED_EXCLUSIONS, add_adaptive_and_coupled_features, add_full_mle_garch_features, add_garch_volatility_features, build_all_features, build_inference_features, build_swiss_showcase_hourly
+from .features import PRUNED_EXCLUSIONS, add_adaptive_and_coupled_features, build_all_features, build_inference_features, build_swiss_showcase_hourly
 from .models import (
     ElectricityPriceUpsampler,
     calibrate_makima_amplitude,
@@ -41,8 +41,6 @@ __all__ = [
     "ZONE_LABELS",
     "ZONES",
     "add_adaptive_and_coupled_features",
-    "add_full_mle_garch_features",
-    "add_garch_volatility_features",
     "build_all_features",
     "build_inference_features",
     "build_swiss_showcase_hourly",

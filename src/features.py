@@ -421,9 +421,13 @@ def build_inference_features(
     include_pruned_traps: bool = True,
     include_adaptive: bool = False,
     exclude_zone: str | None = None,
-    fit_garch_qmle: bool = False,
+    neighbor_same_day_15m_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Build leak-free features for day-ahead hourly schedules without requiring day-D 15-min ground truth."""
+    """Build leak-free features for day-ahead hourly schedules without requiring target-zone 15-min truth.
+
+    For post-12:45 CET (or historical backfill) cold-start mode (`89f`), pass neighboring countries'
+    same-day 15-min prices in `neighbor_same_day_15m_df`; any rows for `exclude_zone` are ignored.
+    """
     target_h = target_hourly_df[["delivery_date", "market_id", "hour_index", "hourly_price_eur_mwh"]].copy()
     target_h["delivery_date"] = pd.to_datetime(target_h["delivery_date"]).dt.normalize()
 
@@ -450,6 +454,27 @@ def build_inference_features(
         hist_rows["target_spread"] = hist_rows["price_eur_mwh"] - hist_rows["hourly_price_eur_mwh"]
         target_rows["price_eur_mwh"] = target_rows["hourly_price_eur_mwh"]
         target_rows["target_spread"] = np.nan
+        if neighbor_same_day_15m_df is not None and len(neighbor_same_day_15m_df) > 0:
+            nbr_day = neighbor_same_day_15m_df[["delivery_date", "market_id", "hour_index", "quarter_index", "price_eur_mwh"]].copy()
+            nbr_day["delivery_date"] = pd.to_datetime(nbr_day["delivery_date"]).dt.normalize()
+            nbr_day = nbr_day[nbr_day["delivery_date"] >= min_target_date]
+            if exclude_zone is not None:
+                nbr_day = nbr_day[nbr_day["market_id"].astype(str) != str(exclude_zone)]
+            if len(nbr_day) > 0:
+                nbr_h = (
+                    nbr_day.groupby(["delivery_date", "market_id", "hour_index"], as_index=False)["price_eur_mwh"]
+                    .mean()
+                    .rename(columns={"price_eur_mwh": "_nbr_h_mean"})
+                )
+                nbr_day = nbr_day.merge(nbr_h, on=["delivery_date", "market_id", "hour_index"], how="left")
+                nbr_day["_nbr_target_spread"] = nbr_day["price_eur_mwh"] - nbr_day["_nbr_h_mean"]
+                target_rows = target_rows.merge(
+                    nbr_day[["delivery_date", "market_id", "hour_index", "quarter_index", "_nbr_target_spread"]],
+                    on=["delivery_date", "market_id", "hour_index", "quarter_index"],
+                    how="left",
+                )
+                target_rows["target_spread"] = target_rows["_nbr_target_spread"]
+                target_rows = target_rows.drop(columns=["_nbr_target_spread"])
         rows = pd.concat([hist_rows, target_rows], ignore_index=True)
     else:
         rows = target_rows
@@ -460,7 +485,7 @@ def build_inference_features(
 
     if include_adaptive:
         rows, _ = add_adaptive_and_coupled_features(
-            rows, zones=zones, exclude_zone=exclude_zone, fit_garch_qmle=fit_garch_qmle
+            rows, zones=zones, exclude_zone=exclude_zone
         )
         rows = rows[rows["delivery_date"] >= min_target_date].reset_index(drop=True)
     return rows
@@ -490,7 +515,8 @@ def build_swiss_showcase_hourly(
         .rename(columns={"price_eur_mwh": "hourly_price_eur_mwh"})
     )
 
-    ch_source = "Alpine cross-border coupled proxy (0.30 AT + 0.30 IT-North + 0.25 FR + 0.15 DE-LU)"
+    ch_source = "PROXY (no offline CH feed): 0.30 AT + 0.30 IT-North + 0.25 FR + 0.15 DE-LU"
+    is_proxy = True
     ch_frames = []
     if try_live_api:
         try:
@@ -508,6 +534,7 @@ def build_swiss_showcase_hourly(
                 if len(ch_live[ch_live["delivery_date"] == t_date]) == 24:
                     ch_frames.append(ch_live[ch_live["delivery_date"].isin([prev_date, t_date])])
                     ch_source = "Official ENTSO-E / Energy-Charts hourly PT60M feed (CH)"
+                    is_proxy = False
         except Exception:
             pass
 
@@ -522,6 +549,8 @@ def build_swiss_showcase_hourly(
         }))
 
     combined = pd.concat([nbr_h, *ch_frames], ignore_index=True).sort_values(["delivery_date", "market_id", "hour_index"], ignore_index=True)
+    combined.attrs["is_proxy"] = is_proxy
+    combined.attrs["ch_source"] = ch_source
     return combined, ch_source
 
 
@@ -553,10 +582,9 @@ def add_adaptive_and_coupled_features(
     exclude_zone: str | None = None,
     prior_slope: float = 1.45,
     stencil_halflife: float = 21.0,
-    fit_garch_qmle: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, list[str]]]:
-    """Augment causal features with continuous MAKIMA spline basis, causal <D EWMA residuals,
-    recursive EWMA Ridge-Stencil predictions, and inverse-spread cross-border neighbor transfer.
+    """Augment causal features with MAKIMA spline curves, past-day EWMA memory,
+    a recursive 4-feature Ridge-Stencil model, and inverse-price-spread neighbor coupling.
     """
     out = full_df.copy()
     out["delivery_date"] = pd.to_datetime(out["delivery_date"]).dt.normalize()
@@ -687,558 +715,8 @@ def add_adaptive_and_coupled_features(
         "nbr_coupled_ewm_res_14d", "nbr_coupled_causal_ridge_stencil_pred",
         "q_x_nbr_slope", "makima_diff_vs_nbr", "min_border_abs_spread",
     ]
-    out, extra_vol_sets = add_garch_volatility_features(
-        out,
-        train_end=TRAIN_END,
-        zones=zones,
-        exclude_zone=exclude_zone,
-        base_101_cols=enhanced_101,
-        return_all_sets=True,
-        prior_slope=prior_slope,
-        fit_garch_qmle=fit_garch_qmle,
-    )
     return out, {
         "cold_start_coupled": cold_coupled,
         "cold_start_sdac": cold_sdac,
         "enhanced_101": enhanced_101,
-        **extra_vol_sets,
     }
-
-
-def _fit_pooled_garch_qmle(
-    R_tr: np.ndarray,
-    var0: np.ndarray,
-    mean0: np.ndarray,
-    asymmetric: bool = False,
-) -> tuple[float, float, float]:
-    """Fit pooled Gaussian Quasi-MLE GARCH(1,1) / GJR-GARCH(1,1) parameters strictly on training days."""
-    from scipy.optimize import minimize
-
-    if len(R_tr) < 10:
-        return (0.10, 0.76, 0.14) if asymmetric else (0.15, 0.78, 0.0)
-    err = R_tr - mean0[None, :]
-    valid_rows = ~np.isnan(err)
-    e2 = np.where(valid_rows, np.minimum(err ** 2, 25.0 * var0[None, :]), var0[None, :])
-    neg = np.where(valid_rows, (err < 0.0).astype("float64"), 0.0)
-
-    def nll(theta: np.ndarray) -> float:
-        if asymmetric:
-            a, b, g = float(theta[0]), float(theta[1]), float(theta[2])
-            pers = a + 0.5 * g + b
-        else:
-            a, b, g = float(theta[0]), float(theta[1]), 0.0
-            pers = a + b
-        if pers >= 0.985:
-            return 1e12 + 1e6 * (pers - 0.985) ** 2
-        w_vec = max(1e-3, 1.0 - pers) * var0
-        s2 = var0.copy()
-        total_loss = 0.0
-        for t in range(len(e2)):
-            vr = valid_rows[t]
-            if np.any(vr):
-                s_v = np.maximum(s2[vr], 1e-4)
-                total_loss += float(np.sum(np.log(s_v) + e2[t, vr] / s_v))
-                s2[vr] = w_vec[vr] + (a + g * neg[t, vr]) * e2[t, vr] + b * s2[vr]
-        return total_loss
-
-    if asymmetric:
-        res = minimize(nll, x0=np.array([0.10, 0.76, 0.14]), bounds=[(0.01, 0.45), (0.30, 0.94), (0.0, 0.40)], method="L-BFGS-B")
-        a, b, g = float(res.x[0]), float(res.x[1]), float(res.x[2])
-        if a + 0.5 * g + b >= 0.985:
-            scale = 0.98 / (a + 0.5 * g + b)
-            a, b, g = a * scale, b * scale, g * scale
-        return a, b, g
-    res = minimize(nll, x0=np.array([0.15, 0.78]), bounds=[(0.01, 0.45), (0.30, 0.94)], method="L-BFGS-B")
-    a, b = float(res.x[0]), float(res.x[1])
-    if a + b >= 0.985:
-        scale = 0.98 / (a + b)
-        a, b = a * scale, b * scale
-    return a, b, 0.0
-
-
-def _fit_pooled_dcc_qmle(Z_slots_tr: list[tuple[np.ndarray, np.ndarray]]) -> tuple[float, float]:
-    """Fit pooled Gaussian Quasi-MLE DCC(1,1) parameters (a, b) on training standardized residuals."""
-    from scipy.optimize import minimize
-
-    if not Z_slots_tr:
-        return 0.06, 0.90
-
-    def nll(theta: np.ndarray) -> float:
-        a, b = float(theta[0]), float(theta[1])
-        if a + b >= 0.985:
-            return 1e12 + 1e6 * (a + b - 0.985) ** 2
-        total = 0.0
-        for Z_tr, Q_bar in Z_slots_tr:
-            Q_t = Q_bar.copy()
-            for t in range(len(Z_tr)):
-                z_t = Z_tr[t]
-                if np.any(np.isnan(z_t)):
-                    continue
-                d_inv = 1.0 / np.sqrt(np.maximum(np.diag(Q_t), 1e-6))
-                R_t = Q_t * np.outer(d_inv, d_inv)
-                np.fill_diagonal(R_t, 1.0)
-                sign, logdet = np.linalg.slogdet(R_t)
-                if sign <= 0:
-                    return 1e12
-                quad = float(z_t @ np.linalg.solve(R_t, z_t))
-                total += float(logdet + quad)
-                Q_t = (1.0 - a - b) * Q_bar + a * np.outer(z_t, z_t) + b * Q_t
-                Q_t = 0.5 * (Q_t + Q_t.T)
-        return total
-
-    res = minimize(nll, x0=np.array([0.06, 0.90]), bounds=[(0.005, 0.30), (0.50, 0.96)], method="L-BFGS-B")
-    a, b = float(res.x[0]), float(res.x[1])
-    if a + b >= 0.985:
-        scale = 0.98 / (a + b)
-        a, b = a * scale, b * scale
-    return a, b
-
-
-def add_garch_volatility_features(
-    enh_df: pd.DataFrame,
-    train_end: str | pd.Timestamp = TRAIN_END,
-    zones: list[str] = ZONES,
-    exclude_zone: str | None = None,
-    base_101_cols: list[str] | None = None,
-    return_all_sets: bool = False,
-    prior_slope: float = 1.45,
-    fit_garch_qmle: bool = False,
-) -> tuple[pd.DataFrame, list[str] | dict[str, list[str]]]:
-    """Build strictly causal (< D) RiskMetrics EWMA, Standard GARCH(1,1), GJR-GARCH(1,1), and DCC-GJR-GARCH features."""
-    out = enh_df.copy()
-    out["delivery_date"] = pd.to_datetime(out["delivery_date"]).dt.normalize()
-    out["_mkt_str"] = out["market_id"].astype(str)
-    m1 = out["makima_unit"].to_numpy("float64", copy=True) if "makima_unit" in out.columns else _unit_makima_spread(out)
-    out["makima_unit"] = m1
-
-    raw_target = out["target_spread"].to_numpy("float64", copy=True) if "target_spread" in out.columns else np.full(len(out), np.nan)
-    is_excl = (out["_mkt_str"] == str(exclude_zone)).to_numpy() if exclude_zone is not None else np.zeros(len(out), dtype=bool)
-    out["_g_hist"] = np.where(is_excl, np.nan, raw_target)
-    out["_g_res14"] = out["_g_hist"] - float(prior_slope) * m1
-
-    cal_grid = pd.date_range(out["delivery_date"].min(), out["delivery_date"].max(), freq="D")
-    piv_y = out.pivot(index="delivery_date", columns=["_mkt_str", "hour_index", "quarter_index"], values="_g_hist").reindex(cal_grid)
-    piv_res = out.pivot(index="delivery_date", columns=["_mkt_str", "hour_index", "quarter_index"], values="_g_res14").reindex(cal_grid)
-    r_i = cal_grid.get_indexer(out["delivery_date"])
-    c_i = piv_y.columns.get_indexer(pd.MultiIndex.from_arrays([out["_mkt_str"], out["hour_index"], out["quarter_index"]]))
-
-    Y = piv_y.to_numpy("float64", copy=True)
-    R = piv_res.to_numpy("float64", copy=True)
-    T, K = R.shape
-    train_mask = np.asarray(cal_grid <= pd.Timestamp(train_end))
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        if np.sum(train_mask) >= 2:
-            var0_r = np.nanvar(R[train_mask], axis=0, ddof=1)
-            var0_y = np.nanvar(Y[train_mask], axis=0, ddof=1)
-            mean0_r = np.nanmean(R[train_mask], axis=0)
-            mean0_y = np.nanmean(Y[train_mask], axis=0)
-        else:
-            var0_r = np.ones(K, dtype="float64")
-            var0_y = np.ones(K, dtype="float64")
-            mean0_r = np.zeros(K, dtype="float64")
-            mean0_y = np.zeros(K, dtype="float64")
-
-    var0_r = np.where(np.isnan(var0_r) | (var0_r < 0.25), 1.0, var0_r)
-    var0_y = np.where(np.isnan(var0_y) | (var0_y < 0.25), 1.0, var0_y)
-    mean0_r = np.where(np.isnan(mean0_r), 0.0, mean0_r)
-    mean0_y = np.where(np.isnan(mean0_y), 0.0, mean0_y)
-
-    if fit_garch_qmle and np.sum(train_mask) >= 10:
-        a_std, b_std, _ = _fit_pooled_garch_qmle(R[train_mask], var0_r, mean0_r, asymmetric=False)
-        w_std = max(1e-3, 1.0 - a_std - b_std)
-        a_gjr, b_gjr, g_gjr = _fit_pooled_garch_qmle(R[train_mask], var0_r, mean0_r, asymmetric=True)
-        w_gjr = max(1e-3, 1.0 - a_gjr - 0.5 * g_gjr - b_gjr)
-    else:
-        w_std, a_std, b_std = 0.07, 0.15, 0.78
-        w_gjr, a_gjr, g_gjr, b_gjr = 0.07, 0.10, 0.14, 0.76
-
-    ewm_vol_std = np.zeros((T, K), dtype="float64")
-    ewm_vol_fast = np.zeros((T, K), dtype="float64")
-    ewm_vol_spread = np.zeros((T, K), dtype="float64")
-    garch_vol_std = np.zeros((T, K), dtype="float64")
-    garch_vol_fast = np.zeros((T, K), dtype="float64")
-    garch_vol_spread = np.zeros((T, K), dtype="float64")
-    gjr_vol_asym = np.zeros((T, K), dtype="float64")
-    gjr_vol_fast = np.zeros((T, K), dtype="float64")
-    gjr_vol_spread = np.zeros((T, K), dtype="float64")
-    garch_cond_res = np.zeros((T, K), dtype="float64")
-    garch_cond_spread = np.zeros((T, K), dtype="float64")
-
-    e2_s, e2_f, e2_y = var0_r.copy(), var0_r.copy(), var0_y.copy()
-    s2_std, s2_fast, s2_y = var0_r.copy(), var0_r.copy(), var0_y.copy()
-    j2_std, j2_fast, j2_y = var0_r.copy(), var0_r.copy(), var0_y.copy()
-    mu_r = mean0_r.copy()
-    mu_y = mean0_y.copy()
-
-    for t in range(T):
-        ewm_vol_std[t] = np.sqrt(np.maximum(e2_s, 1e-4))
-        ewm_vol_fast[t] = np.sqrt(np.maximum(e2_f, 1e-4))
-        ewm_vol_spread[t] = np.sqrt(np.maximum(e2_y, 1e-4))
-        garch_vol_std[t] = np.sqrt(np.maximum(s2_std, 1e-4))
-        garch_vol_fast[t] = np.sqrt(np.maximum(s2_fast, 1e-4))
-        garch_vol_spread[t] = np.sqrt(np.maximum(s2_y, 1e-4))
-        gjr_vol_asym[t] = np.sqrt(np.maximum(j2_std, 1e-4))
-        gjr_vol_fast[t] = np.sqrt(np.maximum(j2_fast, 1e-4))
-        gjr_vol_spread[t] = np.sqrt(np.maximum(j2_y, 1e-4))
-        garch_cond_res[t] = mu_r
-        garch_cond_spread[t] = mu_y
-
-        rt, yt = R[t], Y[t]
-        valid = ~np.isnan(rt)
-        if np.any(valid):
-            err_r = rt[valid] - mu_r[valid]
-            err_y = yt[valid] - mu_y[valid]
-            e2_r = np.minimum(err_r ** 2, 25.0 * var0_r[valid])
-            e2_yv = np.minimum(err_y ** 2, 25.0 * var0_y[valid])
-            neg_r = (err_r < 0.0).astype("float64")
-            neg_y = (err_y < 0.0).astype("float64")
-
-            # 1. RiskMetrics EWMA Volatility (omega = 0, no mean-reversion anchor)
-            e2_s[valid] = 0.90 * e2_s[valid] + 0.10 * e2_r
-            e2_f[valid] = 0.78 * e2_f[valid] + 0.22 * e2_r
-            e2_y[valid] = 0.88 * e2_y[valid] + 0.12 * e2_yv
-
-            # 2. Standard GARCH(1,1) Symmetric Volatility (omega > 0)
-            s2_std[valid] = w_std * var0_r[valid] + a_std * e2_r + b_std * s2_std[valid]
-            s2_fast[valid] = 0.10 * var0_r[valid] + 0.24 * e2_r + 0.66 * s2_fast[valid]
-            s2_y[valid] = w_std * var0_y[valid] + a_std * e2_yv + b_std * s2_y[valid]
-
-            # 3. Asymmetric GJR-GARCH(1,1) Volatility (leverage gamma on negative shocks)
-            j2_std[valid] = w_gjr * var0_r[valid] + (a_gjr + g_gjr * neg_r) * e2_r + b_gjr * j2_std[valid]
-            j2_fast[valid] = 0.10 * var0_r[valid] + (0.16 + 0.18 * neg_r) * e2_r + 0.65 * j2_fast[valid]
-            j2_y[valid] = w_gjr * var0_y[valid] + (a_gjr + g_gjr * neg_y) * e2_yv + b_gjr * j2_y[valid]
-
-            # Volatility-damped conditional mean updates downweighting transient high-variance shocks
-            gain_r = 0.12 / (1.0 + 0.25 * (e2_r / np.maximum(s2_std[valid], 1e-4)))
-            gain_y = 0.12 / (1.0 + 0.25 * (e2_yv / np.maximum(s2_y[valid], 1e-4)))
-            mu_r[valid] = 0.02 * mean0_r[valid] + (0.98 - gain_r) * mu_r[valid] + gain_r * rt[valid]
-            mu_y[valid] = 0.02 * mean0_y[valid] + (0.98 - gain_y) * mu_y[valid] + gain_y * yt[valid]
-
-    out["ewm_vol_std"] = ewm_vol_std[r_i, c_i]
-    out["ewm_vol_fast"] = ewm_vol_fast[r_i, c_i]
-    out["ewm_vol_spread"] = ewm_vol_spread[r_i, c_i]
-    out["ewm_vol_ratio"] = out["ewm_vol_fast"] / (out["ewm_vol_std"] + 1e-4)
-
-    out["garch_vol_std"] = garch_vol_std[r_i, c_i]
-    out["garch_vol_fast"] = garch_vol_fast[r_i, c_i]
-    out["garch_vol_spread"] = garch_vol_spread[r_i, c_i]
-    out["garch_vol_ratio"] = out["garch_vol_fast"] / (out["garch_vol_std"] + 1e-4)
-
-    out["gjr_vol_asym"] = gjr_vol_asym[r_i, c_i]
-    out["gjr_vol_fast"] = gjr_vol_fast[r_i, c_i]
-    out["gjr_vol_spread"] = gjr_vol_spread[r_i, c_i]
-    out["gjr_vol_ratio"] = out["gjr_vol_fast"] / (out["gjr_vol_asym"] + 1e-4)
-
-    out["garch_cond_res"] = garch_cond_res[r_i, c_i]
-    out["garch_cond_spread"] = garch_cond_spread[r_i, c_i]
-    out["adaptive_makima_garch"] = float(prior_slope) * out["makima_unit"] + out["garch_cond_res"]
-
-    # 4. Two-Step DCC-GJR-GARCH(1,1) across the N=4 coupled regions per (hour, quarter) slot
-    dcc_zones = [z for z in zones if z != str(exclude_zone)] if exclude_zone is not None else list(zones)
-    dcc_zones = [z for z in dcc_zones if z in piv_y.columns.get_level_values(0)]
-    N_dcc = len(dcc_zones)
-    dcc_mean_corr = np.zeros((T, K), dtype="float64")
-    dcc_max_corr = np.zeros((T, K), dtype="float64")
-    dcc_cov_spill = np.zeros((T, K), dtype="float64")
-    col_lookup = {col: idx for idx, col in enumerate(piv_y.columns)}
-
-    a_dcc, b_dcc = 0.06, 0.90
-    if N_dcc >= 2:
-        slots = sorted({(h, q) for (_, h, q) in piv_y.columns})
-        slot_cache: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-        for h_s, q_s in slots:
-            c_idx = [col_lookup.get((z, h_s, q_s), -1) for z in dcc_zones]
-            if any(idx < 0 for idx in c_idx):
-                continue
-            c_arr = np.asarray(c_idx, dtype=int)
-            # Standardized residuals z_{i,t} = (r_{i,t} - mu_{i,t}) / sigma_{i,t}^{GJR}
-            Z_slot = (R[:, c_arr] - garch_cond_res[:, c_arr]) / np.maximum(gjr_vol_asym[:, c_arr], 1e-4)
-            Z_slot = np.clip(Z_slot, -5.0, 5.0)
-            valid_tr = train_mask & np.all(~np.isnan(Z_slot), axis=1)
-            if np.sum(valid_tr) >= N_dcc + 2:
-                Q_bar = np.corrcoef(Z_slot[valid_tr], rowvar=False)
-                Q_bar = np.nan_to_num(Q_bar, nan=0.0)
-                np.fill_diagonal(Q_bar, 1.0)
-            else:
-                Q_bar = np.eye(N_dcc, dtype="float64")
-            Q_bar = 0.98 * Q_bar + 0.02 * np.eye(N_dcc, dtype="float64")
-            Q_bar = 0.5 * (Q_bar + Q_bar.T)
-            slot_cache.append((c_arr, Z_slot, Q_bar))
-
-        if fit_garch_qmle and slot_cache and np.sum(train_mask) >= 10:
-            z_tr_samples = [(Z_s[train_mask], Qb) for _, Z_s, Qb in slot_cache[::max(1, len(slot_cache) // 24)]]
-            a_dcc, b_dcc = _fit_pooled_dcc_qmle(z_tr_samples)
-
-        for c_arr, Z_slot, Q_bar in slot_cache:
-            Q_t = Q_bar.copy()
-
-            for t in range(T):
-                diag_inv = 1.0 / np.sqrt(np.maximum(np.diag(Q_t), 1e-6))
-                R_t = (Q_t * np.outer(diag_inv, diag_inv))
-                np.fill_diagonal(R_t, 1.0)
-                R_t = np.clip(R_t, -0.999, 0.999)
-                sig_t = gjr_vol_asym[t, c_arr]  # D_t diagonal; H_t = D_t R_t D_t
-
-                for i in range(N_dcc):
-                    others = [j for j in range(N_dcc) if j != i]
-                    corr_vec = R_t[i, others]
-                    dcc_mean_corr[t, c_arr[i]] = float(np.mean(corr_vec))
-                    dcc_max_corr[t, c_arr[i]] = float(np.max(corr_vec))
-                    # Mean conditional covariance spillover scaled by own sigma_i: sum_{k!=i} H_{ik,t} / sigma_{i,t}
-                    dcc_cov_spill[t, c_arr[i]] = float(np.mean(corr_vec * sig_t[others]))
-
-                z_t = Z_slot[t]
-                if np.all(~np.isnan(z_t)):
-                    Q_t = (1.0 - a_dcc - b_dcc) * Q_bar + a_dcc * np.outer(z_t, z_t) + b_dcc * Q_t
-                    Q_t = 0.5 * (Q_t + Q_t.T)
-
-    out["dcc_mean_corr"] = dcc_mean_corr[r_i, c_i]
-    out["dcc_max_corr"] = dcc_max_corr[r_i, c_i]
-    out["dcc_cov_spill"] = dcc_cov_spill[r_i, c_i]
-
-    key_cols = ["delivery_date", "hour_index", "quarter_index"]
-    piv_g = out.pivot(index=key_cols, columns="_mkt_str", values=["hourly_price_eur_mwh", "garch_cond_res"])
-    avail_zones = [z for z in zones if z in piv_g["hourly_price_eur_mwh"].columns]
-    rn_idx = piv_g.index.get_indexer(pd.MultiIndex.from_arrays([out["delivery_date"], out["hour_index"], out["quarter_index"]]))
-    H_mat = np.column_stack([piv_g[("hourly_price_eur_mwh", z)].to_numpy("float64", copy=True)[rn_idx] for z in avail_zones])
-    hz = out["hourly_price_eur_mwh"].to_numpy("float64", copy=True)[:, None]
-    mask = np.column_stack([(out["_mkt_str"] == z).to_numpy() for z in avail_zones])
-    if exclude_zone is not None and exclude_zone in avail_zones:
-        mask[:, avail_zones.index(exclude_zone)] = True
-    rw = np.where(mask, 0.0, 1.0 / (np.abs(hz - H_mat) + 5.0))
-    wn = rw / np.maximum(rw.sum(axis=1, keepdims=True), 1e-12)
-    M_gres = np.column_stack([piv_g[("garch_cond_res", z)].to_numpy("float64", copy=True)[rn_idx] for z in avail_zones])
-    out["nbr_coupled_garch_res"] = np.nansum(wn * np.nan_to_num(M_gres, nan=0.0), axis=1)
-    out = out.drop(columns=["_mkt_str", "_g_hist", "_g_res14"])
-
-    ewma_cols = {
-        "ewm_res_7d", "ewm_res_14d", "ewm_res_28d",
-        "ewm_spread_7d", "ewm_spread_14d", "ewm_spread_28d",
-        "adaptive_makima_ewm14", "adaptive_makima_ewm7", "nbr_coupled_ewm_res_14d",
-    }
-    ewm_vol_4 = ["ewm_vol_std", "ewm_vol_fast", "ewm_vol_spread", "ewm_vol_ratio"]
-    std_gar_vol_4 = ["garch_vol_std", "garch_vol_fast", "garch_vol_spread", "garch_vol_ratio"]
-    gjr_vol_4 = ["gjr_vol_asym", "gjr_vol_fast", "gjr_vol_spread", "gjr_vol_ratio"]
-    dcc_gjr_4 = ["gjr_vol_asym", "dcc_mean_corr", "dcc_max_corr", "dcc_cov_spill"]
-    garch_9 = [
-        "garch_vol_std", "garch_vol_fast", "gjr_vol_asym",
-        "garch_vol_spread", "garch_vol_ratio",
-        "garch_cond_res", "garch_cond_spread",
-        "adaptive_makima_garch", "nbr_coupled_garch_res",
-    ]
-    if base_101_cols is None:
-        base_101_cols = [c for c in get_feature_sets(list(out.columns))["congestion"]]
-    no_ewm_92 = [c for c in base_101_cols if c not in ewma_cols]
-    sets_dict = {
-        "ewma_vol_105": base_101_cols + ewm_vol_4,
-        "std_garch_vol_105": base_101_cols + std_gar_vol_4,
-        "gjr_vol_105": base_101_cols + gjr_vol_4,
-        "dcc_gjr_vol_105": base_101_cols + dcc_gjr_4,
-        "swap_std_garch_96": no_ewm_92 + std_gar_vol_4,
-        "swap_gjr_garch_96": no_ewm_92 + gjr_vol_4,
-        "swap_dcc_gjr_96": no_ewm_92 + dcc_gjr_4,
-        "garch_101": no_ewm_92 + garch_9,
-    }
-    out.attrs["garch_qmle_params"] = {
-        "fit_garch_qmle": bool(fit_garch_qmle),
-        "w_std": round(float(w_std), 4),
-        "a_std": round(float(a_std), 4),
-        "b_std": round(float(b_std), 4),
-        "w_gjr": round(float(w_gjr), 4),
-        "a_gjr": round(float(a_gjr), 4),
-        "g_gjr": round(float(g_gjr), 4),
-        "b_gjr": round(float(b_gjr), 4),
-        "a_dcc": round(float(a_dcc), 4),
-        "b_dcc": round(float(b_dcc), 4),
-    }
-    return (out, sets_dict) if return_all_sets else (out, sets_dict["garch_101"])
-
-
-def _fit_univariate_garch_mle(x: np.ndarray, asymmetric: bool = False) -> dict[str, float]:
-    """Fit unconstrained Gaussian AR(1)-GARCH(1,1) / AR(1)-GJR-GARCH(1,1) MLE for one series."""
-    from scipy.optimize import minimize
-
-    xv = np.ascontiguousarray(x[~np.isnan(x)], dtype="float64")
-    n = len(xv)
-    m0 = float(np.mean(xv)) if n > 0 else 0.0
-    v0 = max(float(np.var(xv, ddof=1)) if n > 2 else 1.0, 0.25)
-    if n < 12:
-        return {"c": m0, "phi": 0.0, "w": 0.10 * v0, "a": 0.10, "b": 0.78, "g": 0.08 if asymmetric else 0.0, "m0": m0, "v0": v0}
-
-    xd, yd = xv[:-1] - m0, xv[1:] - m0
-    phi0 = float(np.clip(np.dot(xd, yd) / (np.dot(xd, xd) + 1e-6), -0.6, 0.85))
-    c0 = m0 * (1.0 - phi0)
-    max_e2 = 36.0 * v0
-    xv_list = xv.tolist()
-
-    def nll(theta: np.ndarray) -> float:
-        c_p, phi_p, w_p, a_p, b_p = float(theta[0]), float(theta[1]), float(theta[2]), float(theta[3]), float(theta[4])
-        g_p = float(theta[5]) if asymmetric else 0.0
-        pers = a_p + 0.5 * g_p + b_p
-        if w_p <= 1e-6 or pers >= 0.992:
-            return 1e12 + 1e6 * max(0.0, pers - 0.99) ** 2
-        s2 = v0
-        prev = m0
-        loss = 0.0
-        for xt in xv_list:
-            mu = c_p + phi_p * prev
-            sv = s2 if s2 > 1e-4 else 1e-4
-            e = xt - mu
-            e2 = e * e
-            loss += 0.5 * (np.log(sv) + e2 / sv)
-            if e2 > max_e2:
-                e2 = max_e2
-            s2 = w_p + (a_p + (g_p if e < 0.0 else 0.0)) * e2 + b_p * s2
-            prev = xt
-        return loss
-
-    if asymmetric:
-        x0 = np.array([c0, phi0, 0.10 * v0, 0.08, 0.78, 0.08])
-        bounds = [(-50.0, 50.0), (-0.75, 0.90), (1e-4, 2.0 * v0), (0.005, 0.45), (0.20, 0.95), (0.0, 0.40)]
-    else:
-        x0 = np.array([c0, phi0, 0.10 * v0, 0.10, 0.78])
-        bounds = [(-50.0, 50.0), (-0.75, 0.90), (1e-4, 2.0 * v0), (0.005, 0.45), (0.20, 0.95)]
-
-    res = minimize(nll, x0=x0, bounds=bounds, method="L-BFGS-B", options={"maxiter": 45, "ftol": 1e-5})
-    th = res.x
-    c_f, phi_f, w_f, a_f, b_f = float(th[0]), float(th[1]), float(th[2]), float(th[3]), float(th[4])
-    g_f = float(th[5]) if asymmetric else 0.0
-    pers = a_f + 0.5 * g_f + b_f
-    if pers >= 0.99:
-        sc = 0.985 / pers
-        a_f, b_f, g_f = a_f * sc, b_f * sc, g_f * sc
-    return {"c": c_f, "phi": phi_f, "w": w_f, "a": a_f, "b": b_f, "g": g_f, "m0": m0, "v0": v0}
-
-
-def _filter_univariate_garch(params: dict[str, float], series: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Strictly causal (< t) forward pass for one AR(1)-GARCH(1,1) / AR(1)-GJR-GARCH(1,1) MLE fit."""
-    c_p, phi_p, w_p, a_p, b_p, g_p = params["c"], params["phi"], params["w"], params["a"], params["b"], params["g"]
-    m0, v0 = params["m0"], params["v0"]
-    max_e2 = 36.0 * v0
-    T_s = len(series)
-    mu_arr = np.zeros(T_s, dtype="float64")
-    vol_arr = np.zeros(T_s, dtype="float64")
-    s2 = v0
-    prev = m0
-    for t in range(T_s):
-        mu = c_p + phi_p * prev
-        mu_arr[t] = mu
-        vol_arr[t] = np.sqrt(s2 if s2 > 1e-4 else 1e-4)
-        xt = series[t]
-        if not np.isnan(xt):
-            e = xt - mu
-            e2 = min(e * e, max_e2)
-            s2 = w_p + (a_p + (g_p if e < 0.0 else 0.0)) * e2 + b_p * s2
-            prev = xt
-    return mu_arr, vol_arr
-
-
-def add_full_mle_garch_features(
-    enh_df: pd.DataFrame,
-    train_end: str | pd.Timestamp = TRAIN_END,
-    zones: list[str] = ZONES,
-    exclude_zone: str | None = None,
-    base_101_cols: list[str] | None = None,
-    prior_slope: float = 1.45,
-) -> tuple[pd.DataFrame, list[str]]:
-    """Fit per-series unconstrained Full-MLE AR(1)-GARCH(1,1) and AR(1)-GJR-GARCH(1,1) strictly on Train (<= train_end),
-    then filter causally (< D) across the entire dataset to build the `full_mle_101` feature set.
-    """
-    out = enh_df.copy()
-    out["delivery_date"] = pd.to_datetime(out["delivery_date"]).dt.normalize()
-    out["_mkt_str"] = out["market_id"].astype(str)
-    m1 = out["makima_unit"].to_numpy("float64", copy=True) if "makima_unit" in out.columns else _unit_makima_spread(out)
-    out["makima_unit"] = m1
-
-    raw_target = out["target_spread"].to_numpy("float64", copy=True) if "target_spread" in out.columns else np.full(len(out), np.nan)
-    is_excl = (out["_mkt_str"] == str(exclude_zone)).to_numpy() if exclude_zone is not None else np.zeros(len(out), dtype=bool)
-    out["_mle_hist"] = np.where(is_excl, np.nan, raw_target)
-    out["_mle_r14"] = out["_mle_hist"] - float(prior_slope) * m1
-
-    cal_grid = pd.date_range(out["delivery_date"].min(), out["delivery_date"].max(), freq="D")
-    piv_y = out.pivot(index="delivery_date", columns=["_mkt_str", "hour_index", "quarter_index"], values="_mle_hist").reindex(cal_grid)
-    piv_r = out.pivot(index="delivery_date", columns=["_mkt_str", "hour_index", "quarter_index"], values="_mle_r14").reindex(cal_grid)
-    r_i = cal_grid.get_indexer(out["delivery_date"])
-    c_i = piv_y.columns.get_indexer(pd.MultiIndex.from_arrays([out["_mkt_str"], out["hour_index"], out["quarter_index"]]))
-
-    Y = piv_y.to_numpy("float64", copy=True)
-    R = piv_r.to_numpy("float64", copy=True)
-    T, K = R.shape
-    tr_mask = np.asarray(cal_grid <= pd.Timestamp(train_end))
-
-    mle_vol_std = np.zeros((T, K), dtype="float64")
-    mle_vol_fast = np.zeros((T, K), dtype="float64")
-    mle_vol_gjr = np.zeros((T, K), dtype="float64")
-    mle_vol_y = np.zeros((T, K), dtype="float64")
-    mle_mu_r = np.zeros((T, K), dtype="float64")
-    mle_mu_y = np.zeros((T, K), dtype="float64")
-
-    phis, alphas, betas, gammas = [], [], [], []
-    for k in range(K):
-        pr = _fit_univariate_garch_mle(R[tr_mask, k], asymmetric=False)
-        pg = _fit_univariate_garch_mle(R[tr_mask, k], asymmetric=True)
-        py = _fit_univariate_garch_mle(Y[tr_mask, k], asymmetric=False)
-        phis.append(pr["phi"]); alphas.append(pr["a"]); betas.append(pr["b"]); gammas.append(pg["g"])
-
-        mu_rk, vol_rk = _filter_univariate_garch(pr, R[:, k])
-        _, vol_gk = _filter_univariate_garch(pg, R[:, k])
-        mu_yk, vol_yk = _filter_univariate_garch(py, Y[:, k])
-        pr_fast = {**pr, "a": min(0.45, 2.0 * pr["a"]), "b": max(0.10, pr["b"] - pr["a"])}
-        pr_fast["w"] = max(1e-4, (1.0 - pr_fast["a"] - pr_fast["b"]) * pr["v0"])
-        _, vol_fk = _filter_univariate_garch(pr_fast, R[:, k])
-
-        mle_mu_r[:, k] = mu_rk
-        mle_vol_std[:, k] = vol_rk
-        mle_vol_fast[:, k] = vol_fk
-        mle_vol_gjr[:, k] = vol_gk
-        mle_mu_y[:, k] = mu_yk
-        mle_vol_y[:, k] = vol_yk
-
-    out["mle_garch_vol"] = mle_vol_std[r_i, c_i]
-    out["mle_garch_vol_fast"] = mle_vol_fast[r_i, c_i]
-    out["mle_gjr_vol"] = mle_vol_gjr[r_i, c_i]
-    out["mle_garch_vol_y"] = mle_vol_y[r_i, c_i]
-    out["mle_garch_ratio"] = out["mle_garch_vol_fast"] / (out["mle_garch_vol"] + 1e-4)
-    out["mle_mu_r"] = mle_mu_r[r_i, c_i]
-    out["mle_mu_y"] = mle_mu_y[r_i, c_i]
-    out["mle_adaptive_makima"] = float(prior_slope) * out["makima_unit"] + out["mle_mu_r"]
-
-    key_cols = ["delivery_date", "hour_index", "quarter_index"]
-    piv_m = out.pivot(index=key_cols, columns="_mkt_str", values=["hourly_price_eur_mwh", "mle_mu_r"])
-    avail_zones = [z for z in zones if z in piv_m["hourly_price_eur_mwh"].columns]
-    rn_idx = piv_m.index.get_indexer(pd.MultiIndex.from_arrays([out["delivery_date"], out["hour_index"], out["quarter_index"]]))
-    H_mat = np.column_stack([piv_m[("hourly_price_eur_mwh", z)].to_numpy("float64", copy=True)[rn_idx] for z in avail_zones])
-    hz = out["hourly_price_eur_mwh"].to_numpy("float64", copy=True)[:, None]
-    mask = np.column_stack([(out["_mkt_str"] == z).to_numpy() for z in avail_zones])
-    if exclude_zone is not None and exclude_zone in avail_zones:
-        mask[:, avail_zones.index(exclude_zone)] = True
-    rw = np.where(mask, 0.0, 1.0 / (np.abs(hz - H_mat) + 5.0))
-    wn = rw / np.maximum(rw.sum(axis=1, keepdims=True), 1e-12)
-    M_mu = np.column_stack([piv_m[("mle_mu_r", z)].to_numpy("float64", copy=True)[rn_idx] for z in avail_zones])
-    out["mle_nbr_mu_r"] = np.nansum(wn * np.nan_to_num(M_mu, nan=0.0), axis=1)
-    out = out.drop(columns=["_mkt_str", "_mle_hist", "_mle_r14"])
-
-    ewma_cols = {
-        "ewm_res_7d", "ewm_res_14d", "ewm_res_28d",
-        "ewm_spread_7d", "ewm_spread_14d", "ewm_spread_28d",
-        "adaptive_makima_ewm14", "adaptive_makima_ewm7", "nbr_coupled_ewm_res_14d",
-    }
-    if base_101_cols is None:
-        base_101_cols = [c for c in get_feature_sets(list(out.columns))["congestion"]]
-    no_ewm_92 = [c for c in base_101_cols if c not in ewma_cols]
-    mle_9 = [
-        "mle_garch_vol", "mle_garch_vol_fast", "mle_gjr_vol",
-        "mle_garch_vol_y", "mle_garch_ratio",
-        "mle_mu_r", "mle_mu_y",
-        "mle_adaptive_makima", "mle_nbr_mu_r",
-    ]
-    out.attrs["full_mle_summary"] = {
-        "n_series_fit": int(K),
-        "median_phi": round(float(np.median(phis)), 4),
-        "median_alpha": round(float(np.median(alphas)), 4),
-        "median_beta": round(float(np.median(betas)), 4),
-        "median_gamma_gjr": round(float(np.median(gammas)), 4),
-    }
-    return out, no_ewm_92 + mle_9

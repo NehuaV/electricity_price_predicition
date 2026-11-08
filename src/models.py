@@ -511,10 +511,11 @@ class ElectricityPriceUpsampler:
         history_15m_df: pd.DataFrame,
         seasonal_prior: pd.DataFrame,
         exclude_zone: str | None = None,
+        neighbor_same_day_15m_df: pd.DataFrame | None = None,
     ) -> pd.DataFrame:
-        """End-to-end day-ahead scoring from hourly schedules + strictly prior 15-min history."""
+        """Run end-to-end day-ahead prediction from hourly schedules and past 15-min history."""
         needs_adaptive = any(
-            c.startswith(("makima_", "nbr_coupled_", "ewm_", "causal_ridge_", "garch_", "gjr_", "dcc_"))
+            c.startswith(("makima_", "nbr_coupled_", "ewm_", "causal_ridge_"))
             for c in self.feature_cols_
         )
         inferred_excl = exclude_zone
@@ -528,6 +529,7 @@ class ElectricityPriceUpsampler:
             include_pruned_traps=False,
             include_adaptive=needs_adaptive,
             exclude_zone=inferred_excl,
+            neighbor_same_day_15m_df=neighbor_same_day_15m_df,
         )
         out = inf_df[["delivery_date", "market_id", "hour_index", "quarter_index", "hourly_price_eur_mwh"]].copy()
         out["pred_price_eur_mwh"] = self.predict_prices(inf_df)
