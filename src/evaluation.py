@@ -72,6 +72,7 @@ def reconstruct_and_score(eval_df: pd.DataFrame, raw_spread_pred: np.ndarray, la
     assert max_viol <= 1e-4, f"Hourly conservation violated in {label}: {max_viol:.2e} > 1e-4"
 
     abs_err = np.abs(pred_price - actual)
+    sq_err = (pred_price - actual) ** 2
     score_df = pd.DataFrame({
         "market_id": eval_df["market_id"].to_numpy(),
         "delivery_date": eval_df["delivery_date"].to_numpy(),
@@ -85,6 +86,8 @@ def reconstruct_and_score(eval_df: pd.DataFrame, raw_spread_pred: np.ndarray, la
     quarter_maes = score_df.groupby("quarter_index", observed=True)["abs_err"].mean().to_dict()
     return {
         "equal_mae": equal_mae,
+        "overall_rmse": float(np.sqrt(np.mean(sq_err))),
+        "p90_abs_err": float(np.quantile(abs_err, 0.90)),
         "zone_maes": {z: float(zone_maes[z]) for z in present_zones},
         "quarter_maes": {int(k): float(v) for k, v in quarter_maes.items()},
         "max_viol": max_viol,
@@ -168,73 +171,55 @@ def evaluate_day_intervals(
     return pd.DataFrame(summary_rows), slot_96_df, hour_24_df
 
 
-def evaluate_conformal_intervals(
-    cal_df: pd.DataFrame,
-    cal_raw_spread: np.ndarray,
+def summarize_vs_baseline(
     eval_df: pd.DataFrame,
-    eval_raw_spread: np.ndarray,
-    scale_cols: dict[str, str | None] | None = None,
-    alphas: tuple[float, ...] = (0.20, 0.10),
-) -> pd.DataFrame:
-    """Calibrate per-zone locally adaptive split conformal intervals on Verify and evaluate coverage + Winkler score on Unseen.
+    model_preds: dict[str, np.ndarray],
+    baseline_key: str = "MAKIMA (A=2.0)",
+    makima_1_key: str | None = "MAKIMA (A=1.0)",
+    flat_key: str | None = "Flat Hourly",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Compare models against Makima and flat baselines using MAE, RMSE, P90 error, and win rates.
 
-    Compares homoscedastic conformal intervals (`scale=None`) against volatility-scaled residuals
-    `|y - y_hat| / sigma_t` using strictly causal volatility columns (`garch_vol_std`, `gjr_vol_asym`, `dcc_cov_spill`).
+    Returns `(summary_df, daily_mae_df)` where `daily_mae_df` has one row per `(market_id, delivery_date)`.
     """
-    if scale_cols is None:
-        scale_cols = {
-            "Constant (Homoscedastic)": None,
-            "Standard GARCH(1,1) Scale": "garch_vol_std",
-            "Asymmetric GJR-GARCH(1,1) Scale": "gjr_vol_asym",
-            "DCC-GJR-GARCH Spillover Scale": "dcc_cov_spill",
-        }
+    scored = {name: reconstruct_and_score(eval_df, preds, label=name) for name, preds in model_preds.items()}
+    base_res = scored[baseline_key]
+    mak1_mae = scored[makima_1_key]["equal_mae"] if (makima_1_key and makima_1_key in scored) else None
+    flat_mae = scored[flat_key]["equal_mae"] if (flat_key and flat_key in scored) else None
 
-    cal_res = reconstruct_and_score(cal_df, cal_raw_spread, label="conformal_cal")
-    eval_res = reconstruct_and_score(eval_df, eval_raw_spread, label="conformal_eval")
-    cal_err = np.abs(cal_res["pred_price"] - cal_df["price_eur_mwh"].to_numpy("float64"))
-    eval_err = np.abs(eval_res["pred_price"] - eval_df["price_eur_mwh"].to_numpy("float64"))
-    cal_mkt = cal_df["market_id"].astype(str).to_numpy()
-    eval_mkt = eval_df["market_id"].astype(str).to_numpy()
+    daily_base = pd.DataFrame({
+        "market_id": eval_df["market_id"].astype(str).to_numpy(),
+        "delivery_date": pd.to_datetime(eval_df["delivery_date"]).dt.normalize().to_numpy(),
+    })
+    for name, res in scored.items():
+        daily_base[name] = res["abs_err"]
+    daily_mae_df = (
+        daily_base.groupby(["market_id", "delivery_date"], observed=True)[list(model_preds.keys())]
+        .mean()
+        .reset_index()
+    )
 
     rows = []
-    for label, col in scale_cols.items():
-        if col is None:
-            sig_cal = np.ones(len(cal_df), dtype="float64")
-            sig_ev = np.ones(len(eval_df), dtype="float64")
-        else:
-            if col not in cal_df.columns or col not in eval_df.columns:
-                continue
-            sig_cal = np.maximum(np.abs(cal_df[col].to_numpy("float64")), 0.25)
-            sig_ev = np.maximum(np.abs(eval_df[col].to_numpy("float64")), 0.25)
-
-        scores_cal = cal_err / sig_cal
-        for alpha in alphas:
-            radius_ev = np.empty(len(eval_df), dtype="float64")
-            for z in ZONES:
-                m_c = cal_mkt == z
-                m_e = eval_mkt == z
-                if not np.any(m_e):
-                    continue
-                s_z = scores_cal[m_c] if np.any(m_c) else scores_cal
-                n_z = len(s_z)
-                q_level = min(1.0, float(np.ceil((n_z + 1) * (1.0 - alpha)) / n_z))
-                q_z = float(np.quantile(s_z, q_level, method="higher"))
-                radius_ev[m_e] = q_z * sig_ev[m_e]
-
-            covered = eval_err <= radius_ev
-            width = 2.0 * radius_ev
-            miss = np.maximum(eval_err - radius_ev, 0.0)
-            winkler = width + (2.0 / alpha) * miss
-            rows.append({
-                "Scale_Method": label,
-                "Target_Coverage_%": int(round(100.0 * (1.0 - alpha))),
-                "Empirical_Coverage_%": 100.0 * float(np.mean(covered)),
-                "Mean_Width_EUR": float(np.mean(width)),
-                "Median_Width_EUR": float(np.median(width)),
-                "P90_Width_EUR": float(np.quantile(width, 0.90)),
-                "Mean_Winkler_Score": float(np.mean(winkler)),
-            })
-    return pd.DataFrame(rows)
+    for name, res in scored.items():
+        d_beats = int((daily_mae_df[name] < daily_mae_df[baseline_key]).sum()) if name != baseline_key else 0
+        s_beats = float(100.0 * np.mean(res["abs_err"] < base_res["abs_err"])) if name != baseline_key else 0.0
+        row = {
+            "Model": name,
+            "MAE": res["equal_mae"],
+            "RMSE": res["overall_rmse"],
+            "P90_Abs_Err": res["p90_abs_err"],
+            "vs_MAK2_%": 100.0 * (base_res["equal_mae"] - res["equal_mae"]) / base_res["equal_mae"],
+            "vs_MAK1_%": 100.0 * (mak1_mae - res["equal_mae"]) / mak1_mae if mak1_mae else np.nan,
+            "vs_Flat_%": 100.0 * (flat_mae - res["equal_mae"]) / flat_mae if flat_mae else np.nan,
+            "Days_Beat_MAK2": d_beats,
+            "Days_Total": len(daily_mae_df),
+            "Days_Beat_MAK2_%": 100.0 * d_beats / len(daily_mae_df),
+            "Slots_Beat_MAK2_%": s_beats,
+            "Max_Viol": res["max_viol"],
+            **{z: res["zone_maes"][z] for z in ZONES if z in res["zone_maes"]},
+        }
+        rows.append(row)
+    return pd.DataFrame(rows), daily_mae_df
 
 
 class ExperimentTracker:

@@ -5,11 +5,11 @@ from .data import download_entsoe_via_energy_charts, load_entsoe_manual_csv, pre
 from .evaluation import (
     DEFAULT_CV_FOLDS,
     ExperimentTracker,
-    evaluate_conformal_intervals,
     evaluate_day_intervals,
     make_expanding_cv_slices,
     project_zero_mean_4q,
     reconstruct_and_score,
+    summarize_vs_baseline,
 )
 from .features import PRUNED_EXCLUSIONS, add_adaptive_and_coupled_features, build_all_features, build_inference_features, build_swiss_showcase_hourly
 from .models import (
@@ -47,7 +47,6 @@ __all__ = [
     "calibrate_makima_amplitude",
     "calibrate_ridge_stencil_and_blend",
     "download_entsoe_via_energy_charts",
-    "evaluate_conformal_intervals",
     "evaluate_day_intervals",
     "fit_eval_lgb",
     "fit_eval_xgb",
@@ -62,6 +61,7 @@ __all__ = [
     "reconstruct_and_score",
     "run_feature_stage_screen",
     "summarize_by_zone",
+    "summarize_vs_baseline",
     "sweep_2way_ensemble",
     "xgb_projected_mae",
 ]
