@@ -7,8 +7,8 @@ import pytest
 
 from src.config import ZONES
 from src.data import load_entsoe_manual_csv, prepare_dataset
-from src.evaluation import evaluate_conformal_intervals, evaluate_day_intervals, is_4q_aligned, reconstruct_and_score
-from src.features import add_adaptive_and_coupled_features, add_full_mle_garch_features, build_all_features, build_inference_features, build_swiss_showcase_hourly
+from src.evaluation import evaluate_day_intervals, is_4q_aligned, reconstruct_and_score, summarize_vs_baseline
+from src.features import add_adaptive_and_coupled_features, build_all_features, build_inference_features, build_swiss_showcase_hourly
 from src.models import (
     ElectricityPriceUpsampler,
     calibrate_makima_amplitude,
@@ -276,15 +276,6 @@ def test_add_adaptive_and_coupled_features_causality_and_shapes():
     assert len(extra["cold_start_coupled"]) == 88
     assert len(extra["cold_start_sdac"]) == 89
     assert len(extra["enhanced_101"]) == 101
-    assert len(extra["garch_101"]) == 101
-    assert len(extra["ewma_vol_105"]) == 105
-    assert len(extra["std_garch_vol_105"]) == 105
-    assert len(extra["gjr_vol_105"]) == 105
-    assert len(extra["dcc_gjr_vol_105"]) == 105
-    assert len(extra["swap_std_garch_96"]) == 96
-    assert len(extra["swap_gjr_garch_96"]) == 96
-    assert len(extra["swap_dcc_gjr_96"]) == 96
-    assert not any(c.startswith(("ewm_", "adaptive_makima_ewm", "nbr_coupled_ewm")) for c in extra["garch_101"])
 
     probe_date = pd.Timestamp("2026-08-02")
     pert = df[["delivery_date", "market_id", "hour_index", "quarter_index", "price_eur_mwh", "split"]].copy()
@@ -295,11 +286,7 @@ def test_add_adaptive_and_coupled_features_causality_and_shapes():
 
     day_orig = enh_df[enh_df["delivery_date"] == probe_date]
     day_pert = enh_pert[enh_pert["delivery_date"] == probe_date]
-    for col in (
-        "causal_ridge_stencil_pred", "ewm_res_14d", "nbr_coupled_causal_ridge_stencil_pred",
-        "ewm_vol_std", "garch_vol_std", "gjr_vol_asym", "dcc_mean_corr", "dcc_max_corr",
-        "dcc_cov_spill", "garch_cond_res", "nbr_coupled_garch_res",
-    ):
+    for col in ("causal_ridge_stencil_pred", "ewm_res_14d", "nbr_coupled_causal_ridge_stencil_pred"):
         delta = float(np.max(np.abs(day_orig[col].to_numpy("float64") - day_pert[col].to_numpy("float64"))))
         assert delta < 1e-10, f"Leakage in {col}: {delta}"
 
@@ -347,40 +334,72 @@ def test_enhanced_101_day_ahead_inference_parity_and_alignment_guard(tmp_path):
         ElectricityPriceUpsampler(max_rounds=5, w_xgb=0.0).fit(shuffled, extra["enhanced_101"], val_df=va_df)
 
 
-def test_qmle_garch_causality_and_conformal_intervals():
-    raw = _make_synthetic_dataset(14)
+def test_neighbor_same_day_sdac_and_swiss_proxy_flag():
+    raw = _make_synthetic_dataset(12)
     df = prepare_dataset(raw, train_end=pd.Timestamp("2026-07-31"), verify_end=pd.Timestamp("2026-08-03"))
-    base_a, _, _ = build_all_features(df, train_end=pd.Timestamp("2026-07-31"), include_pruned_traps=False)
-    enh_a, extra = add_adaptive_and_coupled_features(base_a, fit_garch_qmle=True)
-    assert enh_a.attrs["garch_qmle_params"]["fit_garch_qmle"] is True
+    base_df, _, prior = build_all_features(df, train_end=pd.Timestamp("2026-07-31"), include_pruned_traps=False)
 
-    probe_date = pd.Timestamp("2026-08-05")
-    pert = df.copy()
-    mask_p = pert["delivery_date"] == probe_date
-    pert.loc[mask_p, "price_eur_mwh"] += np.where(pert.loc[mask_p, "quarter_index"] % 2 == 1, 40.0, -40.0)
-    base_b, _, _ = build_all_features(pert, train_end=pd.Timestamp("2026-07-31"), include_pruned_traps=False)
-    enh_b, _ = add_adaptive_and_coupled_features(base_b, fit_garch_qmle=True)
-    da = enh_a[enh_a["delivery_date"] == probe_date]
-    db = enh_b[enh_b["delivery_date"] == probe_date]
-    for col in ("garch_vol_std", "gjr_vol_asym", "dcc_cov_spill"):
-        assert float(np.max(np.abs(da[col].to_numpy("float64") - db[col].to_numpy("float64")))) < 1e-10
+    target_date = pd.Timestamp("2026-08-02")
+    ch_hourly, ch_source = build_swiss_showcase_hourly(raw, target_date=target_date, try_live_api=False)
+    assert ch_hourly.attrs["is_proxy"] is True
+    assert "PROXY" in ch_source
 
-    va_df = enh_a[enh_a["split"] == "verify"].reset_index(drop=True)
-    un_df = enh_a[enh_a["split"] == "unseen"].reset_index(drop=True)
-    conf_df = evaluate_conformal_intervals(va_df, va_df["makima_2x"].to_numpy(), un_df, un_df["makima_2x"].to_numpy())
-    assert set(conf_df["Target_Coverage_%"]) == {80, 90}
-    assert (conf_df["Mean_Winkler_Score"] > 0.0).all()
+    nbr_same_day = df[df["delivery_date"] == target_date].copy()
+    inf_89 = build_inference_features(
+        ch_hourly,
+        history_15m_df=df,
+        seasonal_prior=prior,
+        include_pruned_traps=False,
+        include_adaptive=True,
+        exclude_zone="CH",
+        neighbor_same_day_15m_df=nbr_same_day,
+    )
+    ch_rows = inf_89[(inf_89["market_id"] == "CH") & (inf_89["delivery_date"] == target_date)]
+    assert len(ch_rows) == 96
+    assert np.isfinite(ch_rows["nbr_coupled_target_spread"]).all()
+    assert float(np.std(ch_rows["nbr_coupled_target_spread"])) > 0.0
 
+    # Injecting a fake CH row into neighbor_same_day_15m_df must not leak into CH features
+    fake_ch = nbr_same_day[nbr_same_day["market_id"] == "DE-LU"].copy()
+    fake_ch["market_id"] = "CH"
+    fake_ch["price_eur_mwh"] += np.where(fake_ch["quarter_index"] % 2 == 1, 80.0, -80.0)
+    inf_89_fake = build_inference_features(
+        ch_hourly,
+        history_15m_df=df,
+        seasonal_prior=prior,
+        include_pruned_traps=False,
+        include_adaptive=True,
+        exclude_zone="CH",
+        neighbor_same_day_15m_df=pd.concat([nbr_same_day, fake_ch], ignore_index=True),
+    )
+    ch_fake = inf_89_fake[(inf_89_fake["market_id"] == "CH") & (inf_89_fake["delivery_date"] == target_date)]
+    np.testing.assert_allclose(
+        ch_rows["nbr_coupled_target_spread"].to_numpy("float64"),
+        ch_fake["nbr_coupled_target_spread"].to_numpy("float64"),
+        atol=1e-12,
+    )
+
+    # Also verify summarize_vs_baseline reports RMSE and win rates cleanly
+    unseen = df[df["split"] == "unseen"].reset_index(drop=True)
+    summary_df, daily_df = summarize_vs_baseline(
+        unseen,
+        {
+            "Flat Hourly": np.zeros(len(unseen)),
+            "MAKIMA (A=1.0)": 0.5 * unseen["target_spread"].to_numpy(),
+            "MAKIMA (A=2.0)": 0.7 * unseen["target_spread"].to_numpy(),
+            "Perfect": unseen["target_spread"].to_numpy(),
+        },
+    )
+    assert len(daily_df) == unseen[["market_id", "delivery_date"]].drop_duplicates().shape[0]
+    perf = summary_df[summary_df["Model"] == "Perfect"].iloc[0]
+    assert perf["MAE"] < 1e-12
+    assert perf["RMSE"] < 1e-12
+    assert perf["Days_Beat_MAK2"] == perf["Days_Total"]
+    assert np.isclose(perf["vs_MAK2_%"], 100.0)
+
+    # Smoke-test calibration helper still works
     cal_df = calibrate_ridge_stencil_and_blend(
-        base_a, enh_a.loc[enh_a["split"] == "verify", "makima_2x"].to_numpy(),
+        base_df, np.zeros(int((base_df["split"] == "verify").sum())),
         prior_slopes=(1.45,), halflives=(21.0,), stencil_weights=(0.0, 0.15),
     )
     assert len(cal_df) == 2 and np.isfinite(cal_df["Hybrid_Verify_MAE"]).all()
-
-    mle_a, mle_feats = add_full_mle_garch_features(enh_a, train_end=pd.Timestamp("2026-07-31"), base_101_cols=extra["enhanced_101"])
-    mle_b, _ = add_full_mle_garch_features(enh_b, train_end=pd.Timestamp("2026-07-31"), base_101_cols=extra["enhanced_101"])
-    assert len(mle_feats) == 101
-    ma = mle_a[mle_a["delivery_date"] == probe_date]
-    mb = mle_b[mle_b["delivery_date"] == probe_date]
-    for col in ("mle_garch_vol", "mle_gjr_vol", "mle_mu_r"):
-        assert float(np.max(np.abs(ma[col].to_numpy("float64") - mb[col].to_numpy("float64")))) < 1e-10
