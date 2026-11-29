@@ -1,29 +1,29 @@
-# Dataset Documentation
+# Dataset Notes
 
-## Provenance & Source
+## Source
 
-All quarter-hourly day-ahead electricity spot prices come from the **ENTSO-E Transparency Platform** (`https://transparency.entsoe.eu/`) via the tokenless public **Fraunhofer ISE Energy-Charts API** (`https://api.energy-charts.info/price`, CC BY 4.0 from Bundesnetzagentur / SMARD.de / ENTSO-E).
+The day-ahead electricity prices come from the **ENTSO-E Transparency Platform** (`https://transparency.entsoe.eu/`) via the public **Fraunhofer ISE Energy-Charts API** (`https://api.energy-charts.info/price`, `CC BY 4.0`).
 
-This portfolio project focuses on the four interconnected European bidding zones bordering Switzerland (`CH`) that transitioned to **15-minute Single Day-Ahead Coupling (SDAC)** Market Time Units on **1 October 2025**:
+The cached file `data/entsoe_15min_prices.csv` (gitignored, downloaded automatically if missing) covers the four countries bordering Switzerland that switched to 15-minute day-ahead auctions on **1 October 2025**:
 
-| Bidding Zone | Market Area | Resolution (since Oct 2025) | Role |
-| :--- | :--- | :---: | :--- |
-| `DE-LU` | Germany / Luxembourg | 15-minute (`PT15M`) | Train / Verification / Unseen Test |
-| `AT` | Austria | 15-minute (`PT15M`) | Train / Verification / Unseen Test |
-| `IT-North` | Italy North | 15-minute (`PT15M`) | Train / Verification / Unseen Test |
-| `FR` | France | 15-minute (`PT15M`) | Train / Verification / Unseen Test |
+| Bidding Zone | Market Area | Resolution (from Oct 2025) |
+| :--- | :--- | :---: |
+| `DE-LU` | Germany / Luxembourg | 15-minute (`PT15M`) |
+| `AT` | Austria | 15-minute (`PT15M`) |
+| `IT-North` | Italy North | 15-minute (`PT15M`) |
+| `FR` | France | 15-minute (`PT15M`) |
 
-*Switzerland (`CH`) reported on hourly (`PT60M`) blocks throughout the Oct 2025 – Oct 2026 transition window, motivating hourly-to-15-minute super-resolution for Swiss forward curves and historical valuation.*
+Switzerland (`CH`) only reported hourly prices (`PT60M`) over this window (`2025-10-01` to `2026-11-18`), so it is not in the CSV. In the notebook and CLI, offline `CH` examples explicitly use a weighted neighbor proxy unless `--try-live-ch` is passed while online.
 
-## Schema (`entsoe_15min_prices.csv`)
+## Columns (`entsoe_15min_prices.csv`)
 
-- **`timestamp_utc`**: Unix epoch timestamp in seconds (UTC).
-- **`delivery_date`**: Market delivery date aligned to **CET/CEST** (`Europe/Zurich`).
-- **`hour_index`**: Hour of delivery day (`1..24`).
-- **`quarter_index`**: Quarter-hour within hour (`1..4`).
-- **`market_id`**: Bidding zone (`DE-LU`, `AT`, `IT-North`, `FR`).
-- **`price_eur_mwh`**: Observed day-ahead market clearing price in **EUR/MWh**.
+- `timestamp_utc` — Unix epoch timestamp (seconds, UTC)
+- `delivery_date` — delivery date in `Europe/Zurich` (CET/CEST)
+- `hour_index` — hour of day (`1..24`)
+- `quarter_index` — quarter-hour within the hour (`1..4`)
+- `market_id` — bidding zone (`DE-LU`, `AT`, `IT-North`, `FR`)
+- `price_eur_mwh` — day-ahead price in EUR/MWh
 
-## Time-Zone & DST Handling
+## DST handling
 
-Daylight-Saving-Time transition dates (`2025-10-26`, `2026-03-29`, `2026-10-25`) produce 23-hour or 25-hour market days and are automatically excluded during download normalization so every retained day contains exactly 24 hours (96 quarter-hours) per zone.
+Three daylight-saving transition days (`2025-10-26`, `2026-03-29`, `2026-10-25`) have 23 or 25 hours and are dropped during download so every remaining day has exactly 96 intervals per zone (`411` days, `157,824` rows total).
