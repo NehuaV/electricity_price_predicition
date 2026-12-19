@@ -9,6 +9,6 @@ __pycache__/
 artifacts/
 catboost_info/
 temp/
-assets/
+assets/*.pdf
 data/*.csv
 AGENTS.md
